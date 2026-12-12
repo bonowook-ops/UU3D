@@ -22,7 +22,7 @@ public:
     template <typename T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
     bool ensure(ID3D12Device* device, ID3D12CommandQueue* queue,
-                uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format);
+                uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format, int hdr_mode = 0);
 
     // eye_left/eye_right are the composited D3D12 per-eye textures (in
     // PIXEL_SHADER_RESOURCE state). Wraps them as D3D11, hands them to the

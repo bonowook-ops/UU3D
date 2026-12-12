@@ -59,6 +59,30 @@ SamplerState samp : register(s0);
 float4 ps_main(VSOut i) : SV_Target {
     return float4(src.Sample(samp, i.uv).rgb, 1.0);
 }
+
+// PQ (ST 2084, BT.2020) eyes -> linear scRGB (BT.709, 1.0 = 80 nits) for the
+// FP16 HDR Katanga texture.
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+static const float3x3 kRec2020ToRec709 = {
+     1.6604910, -0.5876411, -0.0728499,
+    -0.1245505,  1.1328999, -0.0083494,
+    -0.0181508, -0.1005789,  1.1187297 };
+
+float3 pq_to_nits(float3 c) {
+    float3 ep = pow(max(c, 0.0), 1.0 / PQ_M2);
+    float3 num = max(ep - PQ_C1, 0.0);
+    float3 den = PQ_C2 - PQ_C3 * ep;
+    return 10000.0 * pow(num / max(den, 1e-6), 1.0 / PQ_M1);
+}
+
+float4 ps_pq_to_scrgb(VSOut i) : SV_Target {
+    float3 nits = mul(kRec2020ToRec709, pq_to_nits(src.Sample(samp, i.uv).rgb));
+    return float4(nits / 80.0, 1.0);
+}
 )";
 
 } // namespace
@@ -113,12 +137,13 @@ bool Flat3DKatanga::setup_ipc() {
 }
 
 bool Flat3DKatanga::ensure_pipeline(ID3D11Device* device) {
-    if (m_vs != nullptr && m_ps != nullptr && m_sampler != nullptr && m_rasterizer != nullptr) {
+    if (m_vs != nullptr && m_ps != nullptr && m_ps_pq != nullptr && m_sampler != nullptr && m_rasterizer != nullptr) {
         return true;
     }
 
     ComPtr<ID3DBlob> vs_blob{};
     ComPtr<ID3DBlob> ps_blob{};
+    ComPtr<ID3DBlob> ps_pq_blob{};
     ComPtr<ID3DBlob> error_blob{};
 
     auto compile = [&](const char* entry, const char* target, ComPtr<ID3DBlob>& out) {
@@ -133,12 +158,15 @@ bool Flat3DKatanga::ensure_pipeline(ID3D11Device* device) {
         return true;
     };
 
-    if (!compile("vs_main", "vs_5_0", vs_blob) || !compile("ps_main", "ps_5_0", ps_blob)) {
+    if (!compile("vs_main", "vs_5_0", vs_blob) || !compile("ps_main", "ps_5_0", ps_blob) ||
+        !compile("ps_pq_to_scrgb", "ps_5_0", ps_pq_blob)) {
         return false;
     }
 
     if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &m_vs)) ||
-        FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &m_ps))) {
+        FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &m_ps)) ||
+        FAILED(device->CreatePixelShader(ps_pq_blob->GetBufferPointer(), ps_pq_blob->GetBufferSize(), nullptr,
+                                         &m_ps_pq))) {
         spdlog::error("[Flat3D][Katanga] failed to create shaders");
         return false;
     }
@@ -179,7 +207,7 @@ void Flat3DKatanga::release_shared() {
     }
 }
 
-bool Flat3DKatanga::recreate_shared(ID3D11Device* device, uint32_t width, uint32_t height) {
+bool Flat3DKatanga::recreate_shared(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format) {
     if (m_setup_mutex == nullptr) {
         return false;
     }
@@ -198,7 +226,9 @@ bool Flat3DKatanga::recreate_shared(ID3D11Device* device, uint32_t width, uint32
     td.Height = height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; // FIXED — every known consumer's allowlist
+    // BGRA8 for every known consumer's allowlist; R16G16B16A16_FLOAT (scRGB) only
+    // for the SW Zero Company HDR handoff.
+    td.Format = format;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
@@ -232,8 +262,9 @@ bool Flat3DKatanga::recreate_shared(ID3D11Device* device, uint32_t width, uint32
         *(volatile uint64_t*)m_mmf_view = (uint64_t)(uintptr_t)m_shared_handle;
     }
 
-    spdlog::info("[Flat3D][Katanga] shared texture published {}x{} BGRA8 handle=0x{:x}",
-                 width, height, (uint32_t)(uintptr_t)m_shared_handle);
+    spdlog::info("[Flat3D][Katanga] shared texture published {}x{} {} handle=0x{:x}", width, height,
+                 format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "RGBA16F scRGB (HDR)" : "BGRA8",
+                 (uint32_t)(uintptr_t)m_shared_handle);
 
     ReleaseMutex(m_setup_mutex);
     return true;
@@ -260,7 +291,8 @@ ID3D11ShaderResourceView* Flat3DKatanga::srv_for(ID3D11Device* device, ID3D11Tex
     return raw;
 }
 
-bool Flat3DKatanga::ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format) {
+bool Flat3DKatanga::ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format,
+                           int hdr_mode) {
     if (device == nullptr || eye_w == 0 || eye_h == 0) {
         return false;
     }
@@ -282,12 +314,15 @@ bool Flat3DKatanga::ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h,
         m_srv_cache.clear();
     }
 
-    // The shared texture is always BGRA8, so only its size matters.
-    if (m_shared_tex == nullptr || dims_changed) {
-        if (!recreate_shared(device, eye_w * 2, eye_h)) {
+    const DXGI_FORMAT shared_format =
+        hdr_mode != 0 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (m_shared_tex == nullptr || dims_changed || shared_format != m_shared_format) {
+        if (!recreate_shared(device, eye_w * 2, eye_h, shared_format)) {
             return false;
         }
+        m_shared_format = shared_format;
     }
+    m_hdr_mode = hdr_mode;
 
     m_eye_w = eye_w;
     m_eye_h = eye_h;
@@ -317,7 +352,7 @@ void Flat3DKatanga::present(ID3D11DeviceContext* context, ID3D11Texture2D* eye_l
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(m_vs.Get(), nullptr, 0);
-    context->PSSetShader(m_ps.Get(), nullptr, 0);
+    context->PSSetShader(m_hdr_mode == 1 ? m_ps_pq.Get() : m_ps.Get(), nullptr, 0);
     context->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
 
     D3D11_VIEWPORT vp{};
@@ -378,6 +413,7 @@ void Flat3DKatanga::shutdown() {
     m_srv_cache.clear();
     m_vs.Reset();
     m_ps.Reset();
+    m_ps_pq.Reset();
     m_sampler.Reset();
     m_rasterizer.Reset();
 
@@ -400,6 +436,8 @@ void Flat3DKatanga::shutdown() {
     m_ipc_ready = false;
     m_eye_w = m_eye_h = 0;
     m_eye_format = DXGI_FORMAT_UNKNOWN;
+    m_shared_format = DXGI_FORMAT_UNKNOWN;
+    m_hdr_mode = 0;
 }
 
 } // namespace vrmod::flat3d

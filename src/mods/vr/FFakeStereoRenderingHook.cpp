@@ -2689,6 +2689,50 @@ bool sw_zero_company_ue56_is_current_game() {
     return result;
 }
 
+// Flat3D Native Render + Upscale (full side-by-side output such as 3840x1080
+// glasses): the engine is told its window is half the output width, so Slate
+// lays the UI out at 1920 wide, but it still rasterizes across the full-width
+// output (3840). A dedicated UI target of the perceived 1920 width therefore
+// receives the whole UI squeezed into its left half. Keep the dedicated UI
+// target at the full output width so the UI lands unsqueezed in the top-left
+// region that the Flat3D compositor crops (ui_topleft_crop). Every other
+// output, and every other game, keeps the requested extent.
+uint32_t sw_zero_company_flat3d_ui_width(uint32_t width, uint32_t height) {
+    if (!sw_zero_company_ue56_is_current_game() || width == 0 || height == 0) {
+        return width;
+    }
+
+    auto& vr = VR::get();
+    if (vr == nullptr || !vr->is_using_flat3d() || !vr->flat3d_native_pack_engaged()) {
+        return width;
+    }
+
+    if (g_framework == nullptr) {
+        return width;
+    }
+
+    const auto& d3d12 = g_framework->get_d3d12_hook();
+    if (d3d12 == nullptr) {
+        return width;
+    }
+
+    // Only the exact full side-by-side relation (output = 2 x perceived width,
+    // same height). Right after injection the swapchain still reports the
+    // pre-resize window size (e.g. 1928x1119 with its frame) for a moment;
+    // widening to that produced a mismatched UI target and a fatal copy.
+    const uint32_t output_width = d3d12->get_display_width();
+    const uint32_t output_height = d3d12->get_display_height();
+    if (output_height != height || static_cast<uint64_t>(output_width) != static_cast<uint64_t>(width) * 2) {
+        return width;
+    }
+
+    SPDLOG_INFO_ONCE(
+        "[SWZeroCompany][UE5.6][Flat3D] Full side-by-side output: dedicated UI target widened from {}x{} to the "
+        "{}x{} output so the half-width Slate layout is not squeezed",
+        width, height, output_width, output_height);
+    return output_width;
+}
+
 bool bodycam_ue554_is_current_game() {
     static const bool result = []() {
         const auto executable = utility::get_executable();
@@ -3012,13 +3056,30 @@ void sw_zero_company_ue56_copy_texture_region_hook(safetyhook::Context& ctx) {
     const uint64_t packed_width = static_cast<uint64_t>(vr->get_hmd_width()) * 2;
     const uint32_t packed_height = vr->get_hmd_height();
 
+    // The packed size of the last copy this hook clamped. When the eye size
+    // changes at runtime (e.g. switching Flat3D output to Katanga resizes the
+    // window 3840x2160 -> 3834x2143 and the eyes to 3834x2142), the HMD size
+    // updates a few frames before the engine reallocates its packed scene
+    // target, so the engine keeps issuing the old full-box copy (7680x2160)
+    // into the new, smaller desktop target. Accepting the previously clamped
+    // packed size covers exactly that window.
+    static std::atomic<uint64_t> s_last_clamped_packed{0};
+    const uint64_t last_clamped_packed = s_last_clamped_packed.load(std::memory_order_relaxed);
+    const uint64_t last_packed_width = last_clamped_packed >> 32;
+    const uint32_t last_packed_height = static_cast<uint32_t>(last_clamped_packed);
+
+    const bool box_is_current_packed =
+        packed_width != 0 && packed_height != 0 &&
+        src_box->right == packed_width && src_box->bottom == packed_height;
+    const bool box_is_last_clamped_packed =
+        last_packed_width != 0 && last_packed_height != 0 &&
+        src_box->right == last_packed_width && src_box->bottom == last_packed_height;
+
     // Reject normal engine copies before touching either COM resource. The
     // invalid transaction is uniquely a full packed-HMD box into the smaller
     // desktop target at the origin.
-    if (packed_width == 0 || packed_height == 0 ||
-        src_box->left != 0 || src_box->top != 0 || src_box->front != 0 ||
-        src_box->right != packed_width ||
-        src_box->bottom != packed_height ||
+    if (src_box->left != 0 || src_box->top != 0 || src_box->front != 0 ||
+        (!box_is_current_packed && !box_is_last_clamped_packed) ||
         src_box->back != 1)
     {
         return;
@@ -3042,14 +3103,26 @@ void sw_zero_company_ue56_copy_texture_region_hook(safetyhook::Context& ctx) {
     const uint32_t trusted_desktop_height =
         static_cast<uint32_t>(trusted_desktop_extent);
 
+    // The destination is not required to match the trusted desktop extent. On a
+    // full side-by-side display (e.g. 3840x1080 glasses) the engine renders one
+    // eye at the desktop height and issues this copy into a one-eye-sized
+    // target, before any desktop extent has been observed (0x0) and possibly
+    // into a target that never matches it. A box larger than its destination is
+    // rejected by D3D12 in every case, so clamping it can only turn a fatal
+    // command-list error into a valid copy. The source checks below still pin
+    // the copy to the packed-HMD present.
     const bool exact_invalid_present_copy =
-        trusted_desktop_width != 0 && trusted_desktop_height != 0 &&
         src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        src_desc.Width == packed_width && src_desc.Height == packed_height &&
-        dst_desc.Width == trusted_desktop_width &&
-        dst_desc.Height == trusted_desktop_height &&
-        src_desc.Width > dst_desc.Width && src_desc.Height > dst_desc.Height &&
+        // The box (current or last clamped packed size, checked above) must be
+        // the whole source, i.e. the source is that packed scene target.
+        src_desc.Width == src_box->right && src_desc.Height == src_box->bottom &&
+        // Only the width has to overflow. On a flat 3D display (UU3D Flat3D)
+        // each eye is rendered at about the desktop height, so the packed
+        // source may be equal, or (Katanga window: eyes 3834x2142 into a
+        // 3834x2143 backbuffer) one row shorter; the box height is clamped to
+        // the smaller of the two below.
+        src_desc.Width > dst_desc.Width &&
         src_desc.DepthOrArraySize == 1 && dst_desc.DepthOrArraySize == 1 &&
         src_desc.MipLevels == 1 && dst_desc.MipLevels == 1 &&
         src_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
@@ -3070,15 +3143,27 @@ void sw_zero_company_ue56_copy_texture_region_hook(safetyhook::Context& ctx) {
     thread_local D3D12_BOX clamped_box{};
     clamped_box = *src_box;
     clamped_box.right = desktop_width;
-    clamped_box.bottom = desktop_height;
+    clamped_box.bottom = (std::min)(desktop_height, static_cast<uint32_t>(src_desc.Height));
     *reinterpret_cast<const D3D12_BOX**>(ctx.rsp + src_box_stack_offset) = &clamped_box;
 
+    s_last_clamped_packed.store((src_desc.Width << 32) | src_desc.Height, std::memory_order_relaxed);
+
+    if (!box_is_current_packed) {
+        SPDLOG_INFO_ONCE(
+            "[SWZeroCompany][UE5.6][DX12Copy] Clamped a stale packed copy during an eye resize: {}x{} -> {}x{} "
+            "(eyes now {}x{})",
+            src_desc.Width, src_desc.Height, desktop_width, desktop_height, packed_width / 2, packed_height);
+    }
+
     SPDLOG_INFO_ONCE(
-        "[SWZeroCompany][UE5.6][DX12Copy] Clamped the validated packed-HMD to desktop copy from {}x{} to {}x{}",
+        "[SWZeroCompany][UE5.6][DX12Copy] Clamped the validated packed-HMD to desktop copy from {}x{} to {}x{} "
+        "(trusted desktop {}x{})",
         src_desc.Width,
         src_desc.Height,
         desktop_width,
-        desktop_height);
+        desktop_height,
+        trusted_desktop_width,
+        trusted_desktop_height);
 }
 
 bool sw_zero_company_ue56_install_copy_texture_region_hook() {
@@ -8009,6 +8094,49 @@ bool ue55_dx12_try_get_native_resource_direct(
     return false;
 }
 
+bool sw_zero_company_flat3d_native_resource_impl(FRHITexture2D* texture, const char* source, bool is_ui_target,
+                                                 ID3D12Resource*& out_native)
+{
+    out_native = nullptr;
+
+    if (!sw_zero_company_ue56_is_current_game() || !is_ue_5_6_dx12_backend()) {
+        return false;
+    }
+
+    if (texture == nullptr) {
+        return true;
+    }
+
+    if (is_ui_target && g_hook != nullptr) {
+        if (auto* const rtm = g_hook->get_render_target_manager(); rtm != nullptr) {
+            ID3D12Resource* pinned{};
+            if (rtm->try_get_sw_zero_company_pinned_ui_resource(texture, pinned)) {
+                out_native = pinned;
+                return true;
+            }
+        }
+    }
+
+    // Only the byte-validated slot-5 accessor; never a blind slot probe.
+    const auto* const layout = sw_zero_company_ue56_binary_layout();
+    if (layout == nullptr || layout->native_resource == nullptr) {
+        SPDLOG_WARNING_EVERY_N_SEC(5,
+            "[SWZeroCompany][UE5.6][Flat3D] No validated GetNativeResource layout for {}; not probing tex={:x}",
+            source != nullptr ? source : "<unknown>", reinterpret_cast<uintptr_t>(texture));
+        return true;
+    }
+
+    ID3D12Resource* native{};
+    if (ue55_dx12_try_get_native_resource_direct(texture, source, &native, nullptr)) {
+        out_native = native;
+    }
+
+    SPDLOG_INFO_ONCE(
+        "[SWZeroCompany][UE5.6][Flat3D] Using the validated GetNativeResource accessor for Flat3D output; "
+        "the SDK's generic slot discovery is not used");
+    return true;
+}
+
 constexpr std::string_view BODYCAM_UE554_SCENE_VIEWPORT_SOURCE =
     "Bodycam FSceneViewport::InitRHI post";
 
@@ -10213,6 +10341,20 @@ std::optional<uint32_t> resolve_post_init_properties_index_from_uobject(uintptr_
     SPDLOG_WARN("[PostInitProperties] Could not validate the expected UObject::PostInitProperties slots on this build");
     return std::nullopt;
 }
+}
+
+// External entry point (declared in FFakeStereoRenderingHook.hpp) for the
+// Flat3D output path; the implementation lives in this file's anonymous
+// namespace next to the validated accessor it uses.
+bool sw_zero_company_flat3d_native_resource(FRHITexture2D* texture, const char* source, bool is_ui_target,
+                                            ID3D12Resource*& out_native)
+{
+    return sw_zero_company_flat3d_native_resource_impl(texture, source, is_ui_target, out_native);
+}
+
+bool sw_zero_company_flat3d_is_current_game()
+{
+    return sw_zero_company_ue56_is_current_game() && is_ue_5_6_dx12_backend();
 }
 
 namespace {
@@ -39918,7 +40060,34 @@ void* FFakeStereoRenderingHook::slate_draw_window_render_thread(void* renderer, 
             g_hook->note_stable_slate_draw();
             g_hook->attempt_hook_ue55_slate_output_texture_register();
 
-            if (expected_extent) {
+            // Right after injection Flat3D's native output rewrites the window
+            // (frame removed, resized), and Slate can report the transient
+            // pre-resize window extent (e.g. 1928x1119) for a frame. A dedicated
+            // UI target created at that size mismatches everything that follows
+            // and ended in a fatal copy on full side-by-side output. Only act on
+            // an extent that has stayed the same for a short while.
+            static uint32_t s_swzc_slate_w{};
+            static uint32_t s_swzc_slate_h{};
+            static std::chrono::steady_clock::time_point s_swzc_slate_since{};
+            const auto slate_now = std::chrono::steady_clock::now();
+            if (expected_extent &&
+                (expected_extent->width != s_swzc_slate_w || expected_extent->height != s_swzc_slate_h))
+            {
+                s_swzc_slate_w = expected_extent->width;
+                s_swzc_slate_h = expected_extent->height;
+                s_swzc_slate_since = slate_now;
+            }
+            const bool slate_extent_settled =
+                expected_extent && slate_now - s_swzc_slate_since >= std::chrono::milliseconds(500);
+
+            if (expected_extent && !slate_extent_settled) {
+                SPDLOG_INFO_EVERY_N_SEC(
+                    1,
+                    "[SWZeroCompany][UE5.6][SlateUI] Slate extent [{}x{}] changed; waiting for it to settle before "
+                    "creating the dedicated UI target",
+                    expected_extent->width,
+                    expected_extent->height);
+            } else if (expected_extent) {
                 SPDLOG_INFO_EVERY_N_SEC(
                     2,
                     "[SWZeroCompany][UE5.6][SlateUI] trusted Slate extent [{}x{}]; preparing dedicated UI redirection",
@@ -44335,6 +44504,8 @@ void VRRenderTargetManager_Base::request_dedicated_ui_target(uint32_t width, uin
         return;
     }
 
+    width = sw_zero_company_flat3d_ui_width(width, height);
+
     if (ue58_ui_initialization_enabled.load(std::memory_order_acquire)) {
         ue58_ui_initialization.cancel_if(
             [&] { return dedicated_ui_width != width || dedicated_ui_height != height; },
@@ -45753,8 +45924,23 @@ bool VRRenderTargetManager_Base::create_scene_capture() try {
     } else if (kismet_rendering != nullptr) {
         // RTF_RGBA8, or under a committed HDR stereo target the format holding
         // the same encoding (the right eye is copied next to the left one).
-        const auto capture_format = flat3d_hdr_rt::capture_render_target_format();
-        if (capture_format != 2) {
+        // ETextureRenderTargetFormat: 2 = RTF_RGBA8 (BGRA8), 10 = RTF_RGB10A2.
+        // SW Zero Company keeps its scene target in R10G10B10A2, and the Flat3D
+        // compositor copies this capture straight into an eye cache of the
+        // scene's format. A BGRA8 capture makes that copy cross-format and every
+        // compositor command list fails Close() with E_INVALIDARG. Only when no
+        // HDR format was committed; every other game keeps the HDR decision.
+        constexpr uint8_t rtf_rgba8 = 2;
+        constexpr uint8_t rtf_rgb10a2 = 10;
+        auto capture_format = flat3d_hdr_rt::capture_render_target_format();
+        const bool swzc_flat3d_capture = capture_format == rtf_rgba8 &&
+            sw_zero_company_ue56_is_current_game() && VR::get()->is_using_flat3d();
+        if (swzc_flat3d_capture) {
+            capture_format = rtf_rgb10a2;
+            SPDLOG_INFO_ONCE(
+                "[SWZeroCompany][UE5.6][Flat3D] Creating the Native Stereo Fix scene capture as RTF_RGB10A2 to match "
+                "the R10G10B10A2 scene target");
+        } else if (capture_format != rtf_rgba8) {
             spdlog::info("[Flat3D][hdr] Native Stereo Fix capture format {} for a {} stereo target",
                 capture_format, flat3d_hdr_rt::eye_format_name(flat3d_hdr_rt::committed_eye_format()));
         }
