@@ -5,7 +5,7 @@
 namespace vrmod::flat3d {
 
 bool Flat3DKatangaD3D12::ensure(ID3D12Device* device, ID3D12CommandQueue* queue,
-                                uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format) {
+                                uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format, int hdr_mode) {
     if (device == nullptr || queue == nullptr || eye_w == 0 || eye_h == 0) {
         return false;
     }
@@ -29,7 +29,7 @@ bool Flat3DKatangaD3D12::ensure(ID3D12Device* device, ID3D12CommandQueue* queue,
     }
 
     // The shared texture / IPC live on the interop D3D11 device.
-    if (!m_katanga.ensure(m_d11.Get(), eye_w, eye_h, eye_format)) {
+    if (!m_katanga.ensure(m_d11.Get(), eye_w, eye_h, eye_format, hdr_mode)) {
         return false;
     }
 

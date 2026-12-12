@@ -2178,6 +2178,9 @@ private:
     friend class IXRTrackingSystemHook;
 };
 
+// True only for SW Zero Company's validated UE5.6 runtime (cached after the first call).
+bool sw_zero_company_ue56_is_current_game();
+
 // SW Zero Company (UE5.6, revision-validated layout) only: the native D3D12
 // resource behind an RHI texture, for the Flat3D output path. Returns false
 // when this is not SW Zero Company; callers then keep using the generic

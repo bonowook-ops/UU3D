@@ -1668,9 +1668,16 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
     // Katanga handoff via the D3D11On12 bridge. Uses the composited per-eye
     // D3D12 textures; the local window shows a left-eye preview.
     if (params.mode == (int32_t)flat3d::Flat3DOutputMode::KATANGA) {
+        // SW Zero Company only: HDR eyes go out as an FP16 scRGB Katanga texture
+        // (the HDR decision lets Katanga pass HDR there; VR_Flat3D.cpp). Every
+        // other game keeps the 8-bit handoff.
+        int katanga_hdr_mode = 0;
+        if (eye_enc != flat3d::hdr::Encoding::SDR && sw_zero_company_ue56_is_current_game()) {
+            katanga_hdr_mode = eye_enc == flat3d::hdr::Encoding::PQ ? 1 : 2;
+        }
         if (m_flat3d_katanga12.ensure(device, hook->get_command_queue(),
                                       m_flat3d_compositor.eye_width(), m_flat3d_compositor.eye_height(),
-                                      m_flat3d_compositor.eye_format())) {
+                                      m_flat3d_compositor.eye_format(), katanga_hdr_mode)) {
             const int l = params.eye_swap ? 1 : 0;
             m_flat3d_katanga12.present(m_flat3d_compositor.eye_texture(l),
                                        m_flat3d_compositor.eye_texture(1 - l));

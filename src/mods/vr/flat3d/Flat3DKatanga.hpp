@@ -30,7 +30,10 @@ public:
     // Ensures IPC + shader pipeline are up and the shared texture matches the
     // eye size. Returns false (and no-ops) if setup failed. eye_w/eye_h are
     // per-eye (single-eye) render dims; the shared texture is 2*eye_w x eye_h.
-    bool ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format);
+    // hdr_mode: 0 = SDR (BGRA8, as always), 1 = the eyes hold PQ / BT.2020,
+    // 2 = the eyes hold scRGB. 1 and 2 publish an R16G16B16A16_FLOAT scRGB
+    // texture instead (SW Zero Company only; see D3D12Component_Flat3D).
+    bool ensure(ID3D11Device* device, uint32_t eye_w, uint32_t eye_h, DXGI_FORMAT eye_format, int hdr_mode = 0);
 
     // Renders eye_left|eye_right into the shared texture (R-on-LEFT) and
     // flushes so the cross-process consumer sees committed GPU work. The
@@ -43,7 +46,7 @@ public:
 private:
     bool setup_ipc();
     bool ensure_pipeline(ID3D11Device* device);
-    bool recreate_shared(ID3D11Device* device, uint32_t width, uint32_t height);
+    bool recreate_shared(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format);
     void release_shared();
     ID3D11ShaderResourceView* srv_for(ID3D11Device* device, ID3D11Texture2D* eye);
 
@@ -70,6 +73,7 @@ private:
     // Fullscreen-pass pipeline (sample eye SRV -> BGRA8 RTV, force alpha=1).
     ComPtr<ID3D11VertexShader> m_vs{};
     ComPtr<ID3D11PixelShader> m_ps{};
+    ComPtr<ID3D11PixelShader> m_ps_pq{}; // PQ / BT.2020 eyes -> scRGB
     ComPtr<ID3D11SamplerState> m_sampler{};
     ComPtr<ID3D11RasterizerState> m_rasterizer{};
 
@@ -80,6 +84,8 @@ private:
     uint32_t m_eye_w{0};
     uint32_t m_eye_h{0};
     DXGI_FORMAT m_eye_format{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT m_shared_format{DXGI_FORMAT_UNKNOWN};
+    int m_hdr_mode{0};
 };
 
 } // namespace vrmod::flat3d

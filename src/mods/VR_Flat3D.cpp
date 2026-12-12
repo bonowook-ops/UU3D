@@ -3390,6 +3390,15 @@ void VR::update_flat3d_params() {
         in.d3d12 = g_framework->is_dx12();
         in.ue5 = m_fake_stereo_hook != nullptr && m_fake_stereo_hook->has_double_precision();
         in.output = hdr::output_kind_of(mode);
+        // SW Zero Company only: Katanga carries HDR. The shared texture becomes
+        // R16G16B16A16_FLOAT scRGB (Flat3DKatanga), which an HDR-aware consumer
+        // (Vision Restoration's Katanga capture) reads as linear scRGB, so the
+        // decision treats Katanga like a pass-through layout there. Every other
+        // game keeps Katanga as an 8-bit external output (SDR).
+        if (in.output == hdr::OutputKind::External && mode == vrmod::flat3d::Flat3DOutputMode::KATANGA && in.d3d12 &&
+            in.policy != hdr::Policy::ForceSDR && sw_zero_company_ue56_is_current_game()) {
+            in.output = hdr::OutputKind::PassThroughLayout;
+        }
         in.extreme_compat = m_extreme_compat_mode->value();
         in.capture_must_stay_8bit = flat3d_hdr_capture_must_stay_8bit();
         in.eye_format_failed = flat3d_hdr_eye_format_failed();
