@@ -2703,7 +2703,7 @@ uint32_t sw_zero_company_flat3d_ui_width(uint32_t width, uint32_t height) {
     }
 
     auto& vr = VR::get();
-    if (vr == nullptr || !vr->is_using_flat3d() || !vr->flat3d_is_full_sbs()) {
+    if (vr == nullptr || !vr->is_using_flat3d() || !vr->flat3d_native_pack_engaged()) {
         return width;
     }
 
