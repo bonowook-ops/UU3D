@@ -3396,7 +3396,7 @@ void VR::update_flat3d_params() {
         // decision treats Katanga like a pass-through layout there. Every other
         // game keeps Katanga as an 8-bit external output (SDR).
         if (in.output == hdr::OutputKind::External && mode == vrmod::flat3d::Flat3DOutputMode::KATANGA && in.d3d12 &&
-            in.policy != hdr::Policy::ForceSDR && sw_zero_company_ue56_is_current_game()) {
+            in.policy != hdr::Policy::ForceSDR && sw_zero_company_flat3d_is_current_game()) {
             in.output = hdr::OutputKind::PassThroughLayout;
         }
         in.extreme_compat = m_extreme_compat_mode->value();

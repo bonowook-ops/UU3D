@@ -10352,6 +10352,11 @@ bool sw_zero_company_flat3d_native_resource(FRHITexture2D* texture, const char* 
     return sw_zero_company_flat3d_native_resource_impl(texture, source, is_ui_target, out_native);
 }
 
+bool sw_zero_company_flat3d_is_current_game()
+{
+    return sw_zero_company_ue56_is_current_game() && is_ue_5_6_dx12_backend();
+}
+
 namespace {
 bool is_writable_process_range(uintptr_t address, size_t size) {
     if (address == 0 || size == 0 || address + size < address) {

@@ -1672,7 +1672,7 @@ vr::EVRCompositorError D3D12Component::on_frame_flat3d(VR* vr) {
         // (the HDR decision lets Katanga pass HDR there; VR_Flat3D.cpp). Every
         // other game keeps the 8-bit handoff.
         int katanga_hdr_mode = 0;
-        if (eye_enc != flat3d::hdr::Encoding::SDR && sw_zero_company_ue56_is_current_game()) {
+        if (eye_enc != flat3d::hdr::Encoding::SDR && sw_zero_company_flat3d_is_current_game()) {
             katanga_hdr_mode = eye_enc == flat3d::hdr::Encoding::PQ ? 1 : 2;
         }
         if (m_flat3d_katanga12.ensure(device, hook->get_command_queue(),
